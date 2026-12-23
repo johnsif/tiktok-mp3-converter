@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Build output
+build/
+dist/
+
+# Output of the original CLI script and other local-only files
+/TikTok_MP3/
+/failed_links.txt
+/mouna/
+/mouna.rar
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

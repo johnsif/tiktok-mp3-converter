@@ -1,0 +1,113 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Compile check
+        run: python -m py_compile tiktok_mp3_app.pyw packaging/build_release.py setup.py tests/test_app.py
+
+      - name: Offline app tests
+        run: python tests/test_app.py
+
+      - name: Source startup smoke test
+        run: python tiktok_mp3_app.pyw --smoke-test
+
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path tiktok_mp3_app.pyw -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          "App version: $version | Tag: $tag"
+          if ($version -ne $tag) { throw "Tag v$tag does not match APP_VERSION $version." }
+
+      - name: Download FFmpeg essentials
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "ffmpeg-download"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive -LiteralPath $zip -DestinationPath $folder -Force
+          $binary = Get-ChildItem -LiteralPath $folder -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $binary) { throw "ffmpeg.exe was not found in the downloaded archive." }
+          "FFMPEG_BIN=$($binary.Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $binary.FullName -version | Select-Object -First 1
+
+      - name: Build release zip
+        run: python packaging/build_release.py --ffmpeg-dir "$env:FFMPEG_BIN"
+
+      - name: Smoke-test packaged app
+        shell: pwsh
+        run: |
+          $exe = "dist\TikTok MP3 Converter\TikTok MP3 Converter.exe"
+          $info = (Get-Item $exe).VersionInfo
+          "FileVersion=$($info.FileVersion) ProductVersion=$($info.ProductVersion)"
+          if (-not $info.ProductVersion) { throw "The packaged exe has no version resource." }
+          $process = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Packaged app smoke test failed with exit code $($process.ExitCode)." }
+
+      - name: Test the installer and uninstaller
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "TikTok MP3 Install Test"
+          $zip = (Resolve-Path "dist/release/TikTok-MP3-Converter-win64.zip").Path
+          $sums = (Resolve-Path "dist/release/SHA256SUMS.txt").Path
+          ./install.ps1 -ZipFile $zip -ChecksumsFile $sums -InstallDir $installDir -NoDesktopShortcut -NoLaunch
+          $exe = Join-Path $installDir "TikTok MP3 Converter.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "The installer did not place the app in $installDir." }
+          $process = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installed app smoke test failed with exit code $($process.ExitCode)." }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "uninstall.ps1") -Quiet
+          Start-Sleep -Seconds 4
+          if (Test-Path -LiteralPath $installDir) { throw "The uninstaller did not remove $installDir." }
+          "Installer, installed app, and uninstaller all worked."
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TikTok-MP3-Converter-win64
+          path: |
+            dist/release/TikTok-MP3-Converter-win64.zip
+            dist/release/SHA256SUMS.txt
+            dist/release/install.ps1
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $assets = @(
+            "dist/release/TikTok-MP3-Converter-win64.zip",
+            "dist/release/SHA256SUMS.txt",
+            "dist/release/install.ps1"
+          )
+          gh release view $tag --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "TikTok MP3 Converter $tag" --generate-notes
+          }
